@@ -375,11 +375,11 @@ def parse_args():
     parser.add_argument('--img_size', type=int, nargs=2, default=[384, 192], help='Input image size (H W)')
     parser.add_argument('--timesteps', type=int, default=1000)
     parser.add_argument('--steps', type=int, default=50, help='Sampling steps (DDIM or Euler)')    
-    parser.add_argument('--sampler', type=str, default='fm', choices=['ddim', 'fm'], 
+    parser.add_argument('--sampler', type=str, default='ddim', choices=['ddim', 'fm'], 
                         help="Sampler type: 'ddim' for Diffusion, 'fm' for Flow Matching")
     # 路径参数
-    parser.add_argument('--checkpoint_path', type=str, default="FM_results/260522/checkpoints/checkpoint_epoch_220.pth",
-    # parser.add_argument('--checkpoint_path', type=str, default="diff_results/251128/checkpoints/checkpoint_epoch_70.pth",
+    # parser.add_argument('--checkpoint_path', type=str, default="FM_results/260522/checkpoints/checkpoint_epoch_220.pth",
+    parser.add_argument('--checkpoint_path', type=str, default="diff_results/251128/checkpoints/checkpoint_epoch_160.pth",
                         help='Path to model checkpoint')
     parser.add_argument('--data_path', type=str, default='test_data/A002-train-part1_normalized_214.sgy',
                         help='Path to complete data file (.npy or .sgy). If provided, auto-masking is applied '
