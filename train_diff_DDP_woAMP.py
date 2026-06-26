@@ -1,5 +1,4 @@
 import torch
-import torch.nn as nn
 import numpy as np
 import matplotlib.pyplot as plt
 from torch.utils.data import Dataset, DataLoader
@@ -22,7 +21,7 @@ warnings.filterwarnings("ignore", category=UserWarning)
 
 os.environ["CUDA_VISIBLE_DEVICES"] = "0,1,2,3"
 
-DATE=251128
+DATE="260625_diff"
 
 def Args():
     parser = argparse.ArgumentParser(description="Train Conditional Diffusion (DDP)")
@@ -35,10 +34,14 @@ def Args():
     parser.add_argument('--batch_size', type=int, default=24) # 单卡 batch size
     parser.add_argument('--lr', type=float, default=1e-4)
     parser.add_argument('--epochs', type=int, default=200)
-    parser.add_argument('--mask_ratio_range', type=tuple, default=(0.4, 0.7))
+    parser.add_argument('--mask_ratio_range', type=float, nargs=2, default=(0.4, 0.7))
     parser.add_argument('--mask_mode', type=str, default='random',
-                        choices=['random', 'uniform', 'block'],
-                        help="Mask mode: 'random', 'uniform' (evenly spaced), 'block' (contiguous)")
+                        choices=['random', 'uniform', 'block', 'large_gap', 'mixed'],
+                        help="Mask mode. 'mixed' randomly picks between 'random' and 'large_gap' each sample.")
+    parser.add_argument('--blind_interpolation', action='store_true', default=False,
+                        help='Enable blind interpolation: only mask non-zero traces and compute loss on valid traces only')
+    parser.add_argument('--large_gap_prob', type=float, default=0.5,
+                        help='Probability of choosing large_gap in mixed mode. Default: 0.5')
 
     parser.add_argument('--output_dir_png', type=str, default=f"./diff_results/{DATE}/generated_pngs")
     parser.add_argument('--output_dir_npy', type=str, default=f"./diff_results/{DATE}/generated_npys")
@@ -82,9 +85,13 @@ def train(rank, world_size, args):
         train_clean_paths, val_clean_paths = split_dataset(args.data_path,train_ratio=0.9)
 
         train_dataset = seis_dataset(clean_files=train_clean_paths, data_shape=args.img_size,
-                                     mask_ratio_range=args.mask_ratio_range, mask_mode=args.mask_mode)
+                                     mask_ratio_range=args.mask_ratio_range, mask_mode=args.mask_mode,
+                                     blind_interpolation=args.blind_interpolation,
+                                     large_gap_prob=args.large_gap_prob)
         val_dataset   = seis_dataset(clean_files=val_clean_paths,   data_shape=args.img_size,
-                                     mask_ratio_range=args.mask_ratio_range, mask_mode=args.mask_mode)
+                                     mask_ratio_range=args.mask_ratio_range, mask_mode=args.mask_mode,
+                                     blind_interpolation=args.blind_interpolation,
+                                     large_gap_prob=args.large_gap_prob)
 
         train_sampler = DistributedSampler(train_dataset, num_replicas=world_size, rank=rank, shuffle=True)
         val_sampler = DistributedSampler(val_dataset, num_replicas=world_size, rank=rank, shuffle=False)
@@ -118,7 +125,6 @@ def train(rank, world_size, args):
         diffusion_helper = DiffusionHelper(args.timesteps, device=device)
         optimizer = torch.optim.Adam(model.parameters(), lr=args.lr)
         scheduler = CosineAnnealingLR(optimizer, T_max=args.epochs, eta_min=1e-6)
-        criterion = nn.MSELoss()
 
         start_epoch = 0
         if args.resume and os.path.isfile(args.resume) and rank == 0:
@@ -140,16 +146,17 @@ def train(rank, world_size, args):
             total_loss = 0
             train_loop = tqdm(train_loader, desc=f"Train Epoch {epoch+1}/{args.epochs}") if rank == 0 else train_loader
 
-            for masked, original in train_loop:
+            for masked, original, loss_mask in train_loop:
                 optimizer.zero_grad()
-                masked, original = masked.to(device), original.to(device)
+                masked, original, loss_mask = masked.to(device), original.to(device), loss_mask.to(device)
                 t = torch.randint(0, args.timesteps, (original.shape[0],), device=device).long()
                 noise = torch.randn_like(original)
                 x_noisy = diffusion_helper.q_sample(x_start=original, t=t, noise=noise)
 
                 # ====== 普通 FP32 前向 ======
                 predicted_noise = model(x_noisy, t, masked)
-                loss = criterion(noise, predicted_noise)
+                loss_per_pixel = (noise - predicted_noise) ** 2
+                loss = (loss_per_pixel * loss_mask).sum() / (loss_mask.sum() + 1e-8)
 
                 loss.backward()
 
@@ -171,14 +178,15 @@ def train(rank, world_size, args):
             with torch.no_grad():
                 val_loss = 0
                 val_loop = tqdm(val_loader, desc=f"Val Epoch {epoch+1}/{args.epochs}") if rank == 0 else val_loader
-                for masked, original in val_loop:
-                    masked, original = masked.to(device), original.to(device)
+                for masked, original, loss_mask in val_loop:
+                    masked, original, loss_mask = masked.to(device), original.to(device), loss_mask.to(device)
                     t = torch.randint(0, args.timesteps, (original.shape[0],), device=device).long()
                     noise = torch.randn_like(original)
                     x_noisy = diffusion_helper.q_sample(original, t, noise)
 
                     predicted_noise = model(x_noisy, t, masked)
-                    loss = criterion(noise, predicted_noise)
+                    loss_per_pixel = (noise - predicted_noise) ** 2
+                    loss = (loss_per_pixel * loss_mask).sum() / (loss_mask.sum() + 1e-8)
 
                     val_loss += loss.item()
 
@@ -202,15 +210,20 @@ def train(rank, world_size, args):
                 }, checkpoint_path)
                 # 从验证集中取一个样本进行可视化
                 val_iter = iter(val_loader)
-                masked_val, clean_val = next(val_iter)
+                masked_val, clean_val, _ = next(val_iter)
                 masked_val = masked_val[0:1].to(device)
                 clean_val = clean_val[0:1].to(device)
 
                 print("Starting sampling...")
                 start_time = time.time()
-                samples = sample_ddim(model.module, diffusion_helper,
-                                      (1, 1, masked_val.shape[2], masked_val.shape[3]),
-                                      device, cond=masked_val, ddim_timesteps=50)
+                if args.blind_interpolation:
+                    samples = sample_ddim_blind(model.module, diffusion_helper,
+                                                (1, 1, masked_val.shape[2], masked_val.shape[3]),
+                                                device, cond=masked_val, ddim_timesteps=50)
+                else:
+                    samples = sample_ddim(model.module, diffusion_helper,
+                                          (1, 1, masked_val.shape[2], masked_val.shape[3]),
+                                          device, cond=masked_val, ddim_timesteps=50)
                 end_time = time.time()
                 print(f"Sampling time for one sample: {end_time - start_time:.4f} seconds")
 

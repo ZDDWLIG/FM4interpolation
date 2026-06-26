@@ -183,7 +183,7 @@ def save_fig_local(data, save_path, vmin=None, vmax=None):
 def load_model_weights(model, checkpoint_path, device):
     print(f"Loading weights from {checkpoint_path}...")
     checkpoint = torch.load(checkpoint_path, map_location=device)
-    
+
     if 'model_state_dict' in checkpoint:
         state_dict = checkpoint['model_state_dict']
     else:
@@ -192,14 +192,99 @@ def load_model_weights(model, checkpoint_path, device):
     new_state_dict = {}
     for k, v in state_dict.items():
         if k.startswith('module.'):
-            name = k[7:] 
+            name = k[7:]
         else:
             name = k
         new_state_dict[name] = v
-        
+
     model.load_state_dict(new_state_dict)
     model.eval()
     return model
+
+
+@torch.no_grad()
+def blind_inference_patchwise(model, masked_data, patch_size, stride,
+                               device, sampler, steps, diffusion_helper=None,
+                               verbose=True):
+    """
+    盲插值推理：滑动窗口逐 patch 推理 + 拼接。
+
+    Args:
+        model:             UNet 模型
+        masked_data:       (H, W) numpy array，带天然缺失的输入数据
+        patch_size:        (ph, pw) 训练时的 patch 尺寸
+        stride:            (sh, sw) 滑动窗口步长
+        device:            torch device
+        sampler:           'fm' | 'ddim'
+        steps:             采样步数
+        diffusion_helper:  DDIM 采样时需要
+
+    Returns:
+        pred: (H, W) numpy array，重建后的完整数据
+    """
+    H, W = masked_data.shape
+    ph, pw = patch_size
+    sh, sw = stride
+
+    # 用输入数据自身做归一化（盲插值场景下没有 clean 参考）
+    max_val = np.max(np.abs(masked_data))
+    if max_val < 1e-8:
+        max_val = 1.0
+    data_norm = masked_data / max_val
+    if verbose:
+        print(f"Normalization max_val (from input): {max_val:.4f}")
+
+    # 累加器（用于拼接时取平均）
+    pred_accum = np.zeros((H, W), dtype=np.float64)
+    count_accum = np.zeros((H, W), dtype=np.float64)
+
+    # 计算所有 patch 的位置
+    i_starts = list(range(0, H - ph + 1, sh))
+    if not i_starts or i_starts[-1] + ph < H:
+        i_starts.append(max(0, H - ph))
+    j_starts = list(range(0, W - pw + 1, sw))
+    if not j_starts or j_starts[-1] + pw < W:
+        j_starts.append(max(0, W - pw))
+
+    total_patches = len(i_starts) * len(j_starts)
+    patch_idx = 0
+
+    for i in i_starts:
+        for j in j_starts:
+            patch_norm = data_norm[i:i+ph, j:j+pw]
+            cond = torch.from_numpy(patch_norm).float().unsqueeze(0).unsqueeze(0).to(device)
+
+            # pad 到 8 的倍数
+            cond_padded, (oh, ow) = pad_to_multiple_of_8(cond)
+            shape = (1, 1, cond_padded.shape[2], cond_padded.shape[3])
+
+            if sampler == 'fm':
+                samples = sample_ode_euler(model, shape, device, cond=cond_padded, steps=steps)
+            elif sampler == 'ddim':
+                samples = sample_ddim(model, diffusion_helper, shape, device, cond=cond_padded, ddim_timesteps=steps)
+            else:
+                raise ValueError(f"Unknown sampler: {sampler}")
+
+            samples = crop_to_original(samples, (oh, ow))
+            pred_patch = samples[0, 0].cpu().numpy()  # (ph, pw)
+
+            pred_accum[i:i+ph, j:j+pw] += pred_patch
+            count_accum[i:i+ph, j:j+pw] += 1
+
+            patch_idx += 1
+            if verbose and patch_idx % 500 == 0:
+                print(f"  {patch_idx}/{total_patches} patches done")
+
+    # 重叠区域取平均
+    count_accum[count_accum == 0] = 1.0
+    pred_norm = pred_accum / count_accum
+
+    # 反归一化
+    pred = pred_norm * max_val
+    if verbose:
+        print(f"  All {total_patches} patches completed, stitching done.")
+
+    return pred.astype(np.float32)
 
 def main():
     args = parse_args()
@@ -229,10 +314,164 @@ def main():
         diffusion_helper = DiffusionHelper(args.timesteps, device=device)
 
     # 4. 读取数据
+    use_blind_mode = args.blind_input is not None
     use_new_mode = args.data_path is not None
 
-    if not use_new_mode and not args.test_data_path:
-        raise ValueError("Either --data_path (new mode) or --test_data_path (legacy mode) must be provided.")
+    if not use_blind_mode and not use_new_mode and not args.test_data_path:
+        raise ValueError("Either --blind_input (blind mode), --data_path (new mode), "
+                         "or --test_data_path (legacy mode) must be provided.")
+
+    if use_blind_mode:
+        # ============================================================
+        # 盲插值推理模式：整图推理 + padding
+        # 输入带天然缺失的 SGY，padding 到 8 的倍数后直接推理
+        # ============================================================
+        print(f"Blind interpolation mode: reading masked data from {args.blind_input}")
+        if not os.path.exists(args.blind_input):
+            raise FileNotFoundError(f"Blind input file not found: {args.blind_input}")
+
+        deg_npy = load_input_data(args.blind_input)  # (samples, traces)
+        print(f"  Input shape: {deg_npy.shape}")
+
+        gt_npy = None
+        if args.blind_label and os.path.exists(args.blind_label):
+            gt_npy = load_input_data(args.blind_label)
+            print(f"  Label shape: {gt_npy.shape}")
+            max_val = np.max(np.abs(gt_npy))
+            print(f"  Normalization max_val (from label): {max_val:.4f}")
+        else:
+            max_val = np.max(np.abs(deg_npy))
+            print(f"  Normalization max_val (from input): {max_val:.4f}")
+
+        # ---- 选择推理模式 ----
+        if args.patchwise:
+            # ============ Patch 拼接模式 ============
+            print(f"  Patchwise mode: size={args.blind_patch_size}, stride={args.blind_patch_stride}")
+            start_time = time.time()
+            pred = blind_inference_patchwise(
+                model, deg_npy,
+                patch_size=args.blind_patch_size,
+                stride=args.blind_patch_stride,
+                device=device,
+                sampler=args.sampler,
+                steps=args.steps,
+                diffusion_helper=diffusion_helper,
+            )
+            elapsed = time.time() - start_time
+            print(f"  Inference time: {elapsed:.1f}s ({elapsed/60:.1f}min)")
+        else:
+            # ============ 整图推理 + Resampling ============
+            masked_norm = deg_npy / max_val
+            cond_tensor = torch.from_numpy(masked_norm).float().unsqueeze(0).unsqueeze(0).to(device)
+            cond_tensor, orig_hw = pad_to_multiple_of_8(cond_tensor)
+            print(f"  Padded from {orig_hw} → {tuple(cond_tensor.shape[2:])}")
+
+            start_time = time.time()
+            with torch.no_grad():
+                shape = (1, 1, cond_tensor.shape[2], cond_tensor.shape[3])
+                if args.sampler == 'ddim':
+                    if args.no_resample:
+                        samples = sample_ddim(model, diffusion_helper, shape, device,
+                                              cond=cond_tensor, ddim_timesteps=args.steps)
+                    else:
+                        samples = sample_ddim_blind(model, diffusion_helper, shape, device,
+                                                    cond=cond_tensor, ddim_timesteps=args.steps)
+                elif args.sampler == 'fm':
+                    if args.no_resample:
+                        samples = sample_ode_euler(model, shape, device,
+                                                   cond=cond_tensor, steps=args.steps)
+                    else:
+                        samples = sample_ode_euler_blind(model, shape, device,
+                                                         cond=cond_tensor, steps=args.steps)
+            elapsed = time.time() - start_time
+            print(f"  Inference time: {elapsed:.1f}s")
+
+            samples = crop_to_original(samples, orig_hw)
+            pred_gr = samples[0].cpu().numpy().squeeze() * max_val
+            # 盲插值 Resampling 下已知列精确等于输入，无需去均值
+            # 去均值反而会污染已知列的正确重建结果
+            pred = pred_gr
+
+        degraded = deg_npy
+        name_suffix = f"blind_{args.sampler}_{args.steps}"
+
+        # ---- 保存 ----
+        np.save(os.path.join(out_npy_dir, f"inference_pred_{name_suffix}.npy"), pred)
+        np.save(os.path.join(out_npy_dir, f"inference_input_{name_suffix}.npy"), degraded)
+
+        if gt_npy is not None:
+            residual = gt_npy - pred
+            mse = np.mean(residual ** 2)
+            print(f"  Inference MSE: {mse:.6e}")
+            np.save(os.path.join(out_npy_dir, f"inference_gt_{name_suffix}.npy"), gt_npy)
+            np.save(os.path.join(out_npy_dir, f"inference_residual_{name_suffix}.npy"), residual)
+
+            std_val = np.std(gt_npy)
+            vmin, vmax = -1, 1
+            titles = ['Input (degraded)', 'Label (GT)', 'Prediction', 'Residual']
+            imgs = [degraded, gt_npy, pred, residual * 0.5]
+            fig, axes = plt.subplots(1, 4, figsize=(25, 8))
+            for ax, data, title in zip(axes, imgs, titles):
+                ax.imshow(data, cmap='seismic', vmin=vmin, vmax=vmax, aspect='auto')
+                ax.set_title(title)
+            plt.suptitle(f'Blind Interp  MSE={mse:.6e}  {args.sampler} steps={args.steps}', fontsize=12)
+            plt.tight_layout()
+            plt.savefig(os.path.join(out_png_dir, f"inference_{name_suffix}.png"), dpi=120)
+            plt.close()
+        else:
+            pred_diff = pred - degraded
+            std_val = np.std(degraded)
+            vmin, vmax = -2 * std_val, 2 * std_val
+            titles = ['Input (degraded)', 'Prediction', 'Pred - Input']
+            imgs = [degraded, pred, pred_diff]
+            fig, axes = plt.subplots(1, 3, figsize=(21, 6))
+            for ax, data, title in zip(axes, imgs, titles):
+                ax.imshow(data, cmap='seismic', vmin=vmin, vmax=vmax, aspect='auto')
+                ax.set_title(title)
+            plt.tight_layout()
+            plt.savefig(os.path.join(out_png_dir, f"inference_{name_suffix}.png"), dpi=120)
+            plt.close()
+
+        print(f"All results saved to {args.output_dir}")
+
+        # ---- 可选输出 SGY ----
+        if args.blind_output_sgy:
+            print(f"Writing output SGY to {args.blind_output_sgy}...")
+            try:
+                import segyio
+                try:
+                    with segyio.open(args.blind_input, 'r', strict=False) as src:
+                        spec = segyio.spec()
+                        spec.samples = src.samples      # 复制采样时间轴
+                        spec.tracecount = pred.shape[1]
+                        spec.format = src.format
+                        spec.sorting = src.sorting
+                        # 复制二进制道头（含采样间隔 dt）
+                        spec.bin = src.bin
+                        with segyio.create(args.blind_output_sgy, spec) as dst:
+                            for ti in range(pred.shape[1]):
+                                dst.trace[ti] = pred[:, ti].astype(np.float32)
+                                dst.header[ti] = src.header[ti]
+                    print("  SGY output written (headers + bin copied from input).")
+                except Exception as e:
+                    print(f"  Cannot copy headers from input ({e}), using minimal headers.")
+                    spec = segyio.spec()
+                    spec.samples = range(pred.shape[0])
+                    spec.tracecount = pred.shape[1]
+                    spec.format = 5
+                    spec.sorting = 2
+                    with segyio.create(args.blind_output_sgy, spec) as dst:
+                        for ti in range(pred.shape[1]):
+                            dst.trace[ti] = pred[:, ti].astype(np.float32)
+                            dst.header[ti] = {segyio.TraceField.TraceNumber: ti + 1}
+                    print("  SGY output written (minimal headers).")
+            except ImportError:
+                print("  segyio not available, falling back to npy.")
+                np.save(args.blind_output_sgy.replace('.sgy', '.npy') if args.blind_output_sgy.endswith('.sgy')
+                        else args.blind_output_sgy + '.npy', pred)
+                np.save(args.blind_output_sgy.replace('.sgy', '.npy'), pred)
+
+        return
 
     if use_new_mode:
         # ---- 新模式：传入完整数据，自动 mask ----
@@ -403,7 +642,27 @@ def parse_args():
                         help='Start trace index for gap. -1 = random. Default: -1')
     
     parser.add_argument('--output_dir', type=str, default="test_results_shots", help="Root output directory")
-    
+
+    # ---- 盲插值推理参数 ----
+    parser.add_argument('--blind_input', type=str, default=None,
+                        help='Path to pre-masked SGY/npy for blind interpolation inference. '
+                             'Full-image inference with padding to multiples of 8.')
+    parser.add_argument('--blind_label', type=str, default=None,
+                        help='(Optional) Path to clean SGY/npy label for MSE comparison '
+                             'and improved normalization.')
+    parser.add_argument('--blind_output_sgy', type=str, default=None,
+                        help='(Optional) Path to save reconstructed data as SGY.')
+    parser.add_argument('--no_resample', action='store_true', default=False,
+                        help='Disable resampling in blind mode. All traces (including known) '
+                             'are generated purely by the model, no copying from input.')
+    parser.add_argument('--patchwise', action='store_true', default=False,
+                        help='Use patch-based sliding window inference + stitching '
+                             '(for large SGY files). Default: full-image inference.')
+    parser.add_argument('--blind_patch_size', type=int, nargs=2, default=[512, 256],
+                        help='Patch size (H W) for patchwise mode. Default: 512 256')
+    parser.add_argument('--blind_patch_stride', type=int, nargs=2, default=[256, 128],
+                        help='Stride (H W) for patchwise mode. Default: 256 128')
+
     parser.add_argument('--gpu', type=int, default=2, help='GPU id to use')
 
     return parser.parse_args()

@@ -1,5 +1,4 @@
 import torch
-import torch.nn as nn
 import numpy as np
 import matplotlib.pyplot as plt
 from torch.utils.data import Dataset, DataLoader
@@ -21,7 +20,7 @@ warnings.filterwarnings("ignore")
 
 # ... (Args, setup, cleanup 函数保持不变) ...
 os.environ["CUDA_VISIBLE_DEVICES"] = "0,1,2,3"
-DATE=260522
+DATE="260624_full"
 
 def Args():
     parser = argparse.ArgumentParser(description="Train Conditional Flow Matching (DDP)")
@@ -34,7 +33,14 @@ def Args():
     parser.add_argument('--batch_size', type=int, default=24)
     parser.add_argument('--lr', type=float, default=1e-4)
     parser.add_argument('--epochs', type=int, default=300)
-    parser.add_argument('--mask_ratio_range', type=tuple, default=(0.3, 0.7))
+    parser.add_argument('--mask_ratio_range', type=float, nargs=2, default=(0.3, 0.7))
+    parser.add_argument('--blind_interpolation', action='store_true', default=False,
+                        help='Enable blind interpolation: only mask non-zero traces and compute loss on valid traces only')
+    parser.add_argument('--mask_mode', type=str, default='random',
+                        choices=['random', 'uniform', 'block', 'large_gap', 'mixed'],
+                        help="Mask mode. 'mixed' randomly picks between 'random' and 'large_gap' each sample.")
+    parser.add_argument('--large_gap_prob', type=float, default=0.5,
+                        help='Probability of choosing large_gap in mixed mode. Default: 0.5')
 
     parser.add_argument('--output_dir_png', type=str, default=f"./FM_results/{DATE}/generated_pngs")
     parser.add_argument('--output_dir_npy', type=str, default=f"./FM_results/{DATE}/generated_npys")
@@ -77,10 +83,16 @@ def train(rank, world_size, args):
 
         train_clean_paths, val_clean_paths = split_dataset(args.data_path,train_ratio=0.8)
 
-        train_dataset = seis_dataset(clean_files=train_clean_paths, data_shape=args.img_size, 
-                                     mask_ratio_range=args.mask_ratio_range)
-        val_dataset   = seis_dataset(clean_files=val_clean_paths,   data_shape=args.img_size, 
-                                     mask_ratio_range=args.mask_ratio_range)
+        train_dataset = seis_dataset(clean_files=train_clean_paths, data_shape=args.img_size,
+                                     mask_ratio_range=args.mask_ratio_range,
+                                     mask_mode=args.mask_mode,
+                                     blind_interpolation=args.blind_interpolation,
+                                     large_gap_prob=args.large_gap_prob)
+        val_dataset   = seis_dataset(clean_files=val_clean_paths,   data_shape=args.img_size,
+                                     mask_ratio_range=args.mask_ratio_range,
+                                     mask_mode=args.mask_mode,
+                                     blind_interpolation=args.blind_interpolation,
+                                     large_gap_prob=args.large_gap_prob)
 
         train_sampler = DistributedSampler(train_dataset, num_replicas=world_size, rank=rank, shuffle=True)
         val_sampler = DistributedSampler(val_dataset, num_replicas=world_size, rank=rank, shuffle=False)
@@ -104,7 +116,6 @@ def train(rank, world_size, args):
         
         optimizer = torch.optim.Adam(model.parameters(), lr=args.lr)
         scheduler = CosineAnnealingLR(optimizer, T_max=args.epochs, eta_min=1e-6)
-        criterion = nn.MSELoss()
 
         start_epoch = 0
         if args.resume and os.path.isfile(args.resume) and rank == 0:
@@ -126,29 +137,31 @@ def train(rank, world_size, args):
             total_loss = 0
             train_loop = tqdm(train_loader, desc=f"Train Epoch {epoch+1}/{args.epochs}") if rank == 0 else train_loader
 
-            for masked, original in train_loop:
+            for masked, original, loss_mask in train_loop:
                 optimizer.zero_grad()
-                masked, original = masked.to(device), original.to(device)
-                
+                masked, original, loss_mask = masked.to(device), original.to(device), loss_mask.to(device)
+
                 # --- 修改 2: Flow Matching 训练逻辑 ---
-                
+
                 # 1. 采样时间 t ~ Uniform(0, 1)
-                t = torch.rand(original.shape[0], device=device) 
-                
+                t = torch.rand(original.shape[0], device=device)
+
                 # 2. 采样噪声 x0 ~ N(0, I)
-                noise = torch.randn_like(original) 
-                
+                noise = torch.randn_like(original)
+
                 # 3. 构造路径 x_t = (1-t) * noise + t * original
                 x_t = fm_helper.q_sample(x_start=noise, x_end=original, t=t)
-                
+
                 # 4. 计算 Flow Matching 目标速度场: v = original - noise
                 target_v = original - noise
-                
+
                 # 5. 模型预测
                 # 注意: 为了适配 Positional Embedding，将 t [0,1] 映射到 [0, 999]
                 predicted_v = model(x_t, t * 999, masked)
-                
-                loss = criterion(predicted_v, target_v)
+
+                # 6. 盲插值：loss 只在有效像素上计算
+                loss_per_pixel = (predicted_v - target_v) ** 2
+                loss = (loss_per_pixel * loss_mask).sum() / (loss_mask.sum() + 1e-8)
 
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
@@ -168,17 +181,18 @@ def train(rank, world_size, args):
             with torch.no_grad():
                 val_loss = 0
                 val_loop = tqdm(val_loader, desc=f"Val Epoch {epoch+1}/{args.epochs}") if rank == 0 else val_loader
-                for masked, original in val_loop:
-                    masked, original = masked.to(device), original.to(device)
-                    
+                for masked, original, loss_mask in val_loop:
+                    masked, original, loss_mask = masked.to(device), original.to(device), loss_mask.to(device)
+
                     # 验证集同样的 FM 逻辑
                     t = torch.rand(original.shape[0], device=device)
                     noise = torch.randn_like(original)
                     x_t = fm_helper.q_sample(x_start=noise, x_end=original, t=t)
                     target_v = original - noise
-                    
+
                     predicted_v = model(x_t, t * 999, masked)
-                    loss = criterion(predicted_v, target_v)
+                    loss_per_pixel = (predicted_v - target_v) ** 2
+                    loss = (loss_per_pixel * loss_mask).sum() / (loss_mask.sum() + 1e-8)
 
                     val_loss += loss.item()
 
@@ -204,7 +218,7 @@ def train(rank, world_size, args):
 
                 # 从验证集中取一个样本进行可视化
                 val_iter = iter(val_loader)
-                masked_val, clean_val = next(val_iter)
+                masked_val, clean_val, _ = next(val_iter)
                 masked_val = masked_val[0:1].to(device)
                 clean_val = clean_val[0:1].to(device)
 
